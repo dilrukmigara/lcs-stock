@@ -6,24 +6,80 @@ const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll
 let db,items=[],current,photo='',processing=false,timer,dirty=false;
 const edit=$('#edit'),form=$('#form'),reader=$('#reader'),backup=$('#backup');
 function say(s){clearTimeout(timer);$('#toast').textContent=s;$('#toast').hidden=false;timer=setTimeout(()=>$('#toast').hidden=true,2800)}
+let nextCode=101;
+const validCode=n=>Number.isSafeInteger(n)&&n>=101&&n<=999999999;
+function validStock(x){
+ return Number.isFinite(x.qty)&&x.qty>=0&&x.qty<=999999999&&
+ (x.unit==='pc'?Number.isInteger(x.qty):x.unit==='kg'&&Math.round(x.qty*1000)/1000===x.qty)
+}
+function stockLabel(x){return x.qty+' '+(x.unit==='kg'?'kg':x.qty===1?'Unit':'Units')}
+function openDB(){return new Promise((resolve,reject)=>{
+ const r=indexedDB.open('lcs-stock',2)
+ r.onblocked=()=>$('#list').textContent='Close other LCS Stock windows, then reopen this one.'
+ r.onerror=()=>reject(r.error)
+ r.onsuccess=()=>{r.result.onversionchange=()=>r.result.close();resolve(r.result)}
+ r.onupgradeneeded=e=>{
+  const d=r.result,meta=d.createObjectStore('settings')
+  function migrate(rows){
+   if(d.objectStoreNames.contains('products'))d.deleteObjectStore('products')
+   const p=d.createObjectStore('products',{keyPath:'itemCode'})
+   p.createIndex('sourceId','id',{unique:true})
+   p.createIndex('barcode','barcodeKey',{unique:true})
+   let n=101
+   for(const x of rows.sort((a,b)=>a.created-b.created||a.id.localeCompare(b.id))){
+    x.itemCode=n++;x.qty=0;x.unit='pc';if(x.code)x.barcodeKey=x.code;else delete x.barcodeKey;p.add(x)
+   }
+   meta.put(n,'next')
+  }
+  if(!e.oldVersion)migrate([])
+  else r.transaction.objectStore('products').getAll().onsuccess=ev=>migrate(ev.target.result)
+ }
+})}
+function writeItems(rows,editing=false,floor=101){
+ return new Promise((resolve,reject)=>{
+  const t=db.transaction(['settings','products'],'readwrite'),p=t.objectStore('products'),m=t.objectStore('settings')
+  t.onabort=()=>reject(t.error||Error('Invalid item'))
+  t.oncomplete=()=>resolve(rows)
+  m.get('next').onsuccess=ev=>{
+   let n=Math.max(ev.target.result,floor)
+   for(const x of rows)if(validCode(x.itemCode))n=Math.max(n,x.itemCode+1)
+   for(const x of rows){
+    if(!x.itemCode)x.itemCode=n++
+    if(!validCode(x.itemCode)||!validStock(x)){t.abort();return}
+    if(x.code)x.barcodeKey=x.code;else delete x.barcodeKey
+    if(editing){
+     p.get(x.itemCode).onsuccess=e=>{if(e.target.result?.id===x.id)p.put(x);else t.abort()}
+    }else p.add(x)
+   }
+   m.put(n,'next')
+  }
+ })
+}
+function unitChanged(){
+ const kg=$('#unit').value==='kg',q=$('#qty')
+ q.step=kg?'0.001':'1';q.inputMode=kg?'decimal':'numeric';q.placeholder=kg?'1.250':'12'
+ $('#basis').textContent=kg?'Price and profit per kg':'Price and profit per unit'
+}
+$('#unit').onchange=unitChanged
+
 function tx(mode,fn){return new Promise((ok,no)=>{let t=db.transaction('products',mode),r=fn(t.objectStore('products'));t.oncomplete=()=>ok(r?.result);t.onabort=()=>no(t.error)})}
-async function refresh(){items=await tx('readonly',s=>s.getAll());render()}
+async function refresh(){items=await tx('readonly',s=>s.getAll());nextCode=await new Promise((ok,no)=>{let r=db.transaction('settings').objectStore('settings').get('next');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});render()}
 function render(){
- let q=$('#q').value.toLowerCase().trim(),a=items.filter(x=>[x.si,x.en,x.code].join(' ').toLowerCase().includes(q));
- a.sort([(x,y)=>y.updated-x.updated,(x,y)=>(x.en||x.si).localeCompare(y.en||y.si),(x,y)=>x.price-y.price,(x,y)=>y.price-x.price,(x,y)=>(y.profit??-Infinity)-(x.profit??-Infinity)][$('#order').selectedIndex]);
+ let q=$('#q').value.toLowerCase().trim(),a=items.filter(x=>[x.si,x.en,x.code,'#'+x.itemCode].join(' ').toLowerCase().includes(q));
+ a.sort([(x,y)=>y.updated-x.updated,(x,y)=>(x.en||x.si).localeCompare(y.en||y.si),(x,y)=>x.price-y.price,(x,y)=>y.price-x.price,(x,y)=>(y.profit??-Infinity)-(x.profit??-Infinity),(x,y)=>x.itemCode-y.itemCode][$('#order').selectedIndex]);
  $('#count').textContent=items.length;$('#today').textContent=items.filter(x=>day(x.created)===day(Date.now())).length;$('#coded').textContent=items.filter(x=>x.code).length;$('#title').textContent=q?'Results ('+a.length+')':'All items';
- $('#list').innerHTML=a.map(x=>`<button class=item data-id="${x.id}">${x.photo?'<img alt="" loading=lazy src="'+x.photo+'">':'<span class=placeholder>'+icon('box')+'</span>'}<span class=grow>${esc(x.en||x.si)}<small>${x.en?esc(x.si):''}</small><small>${esc(x.code)}</small></span><span class=amount>${rs(x.price)}${x.profit===null?'':'<small>Profit '+rs(x.profit)+'</small>'}</span></button>`).join('')||'<div class=empty>'+icon(q?'search':'box')+'<h2>'+(q?'No matches':'Add your first item')+'</h2><p>'+(q?'Try a different name or code.':'Tap New Item or scan a barcode.')+'</p></div>'
+ $('#list').innerHTML=a.map(x=>`<button class=item data-id="${x.id}">${x.photo?'<img alt="" loading=lazy src="'+x.photo+'">':'<span class=placeholder>'+icon('box')+'</span>'}<span class=grow><span class=badge>#${x.itemCode}</span> ${esc(x.en||x.si)}<small>${x.en?esc(x.si):''}</small><small>${esc(x.code)}</small></span><span class=amount><span class="quantity ${x.qty===0?'zero':''}">${stockLabel(x)}</span>${rs(x.price)}${x.profit===null?'':'<small>Profit '+rs(x.profit)+'</small>'}</span></button>`).join('')||'<div class=empty>'+icon(q?'search':'box')+'<h2>'+(q?'No matches':'Add your first item')+'</h2><p>'+(q?'Try a different name or code.':'Tap New Item or scan a barcode.')+'</p></div>'
 }
 async function init(){
  try{
- db=await new Promise((ok,no)=>{let r=indexedDB.open('lcs-stock',1);r.onupgradeneeded=()=>r.result.createObjectStore('products',{keyPath:'id'});r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+ db=await openDB();
  await refresh();$('#new').disabled=$('#quick').disabled=false
  }catch{$('#list').textContent='Local storage unavailable. Open in a regular Safari window.'}
 }
 $('#q').oninput=render;$('#order').onchange=render;
 function preview(){ $('#photo').innerHTML=photo?'<img src="'+photo+'" alt="Selected product">':icon('photo');$('#remove').hidden=!photo }
 function openItem(x=null,code=''){
- current=x;form.reset();dirty=false;$('#err').textContent='';$('#heading').textContent=x?'Edit item':'New item';$('#del').hidden=!x;
+ current=x;form.reset();$('#itemCode').textContent='#'+(x?.itemCode??nextCode);$('#qty').value=x?.qty??0;$('#unit').value=x?.unit||'pc';unitChanged();dirty=false;$('#err').textContent='';$('#heading').textContent=x?'Edit item':'New item';$('#del').hidden=!x;
  for(let k of ['en','si','price','profit','code'])$('#'+k).value=x?.[k]??(k==='code'?code:'');
  photo=x?.photo||'';preview();edit.showModal();edit.scrollTop=0
 }
@@ -41,16 +97,17 @@ async function choose(e){
 $('#cam').onchange=$('#gallery').onchange=choose;
 form.onsubmit=async e=>{
  e.preventDefault();if(processing)return;
- let x={id:current?.id||crypto.randomUUID(),created:current?.created||Date.now(),updated:Date.now(),photo};
+ let x={itemCode:current?.itemCode,qty:$('#qty').valueAsNumber,unit:$('#unit').value,id:current?.id||crypto.randomUUID(),created:current?.created||Date.now(),updated:Date.now(),photo};
  for(let k of ['en','si','code'])x[k]=$('#'+k).value.trim();
  x.price=Number($('#price').value);x.profit=$('#profit').value===''?null:Number($('#profit').value);
+ if(!validStock(x)){$('#err').textContent='Use whole units or kg with up to 3 decimal places.';return}
  if(!x.en&&!x.si){$('#err').textContent='Enter a name in Sinhala or English.';return}
  let duplicate=items.find(y=>x.code&&x.code===y.code&&x.id!==y.id);
  if(duplicate){$('#err').textContent='Barcode already saved for '+(duplicate.en||duplicate.si);return}
  $('#save').disabled=true;
- try{await tx('readwrite',s=>s.put(x));$('#q').value='';await refresh();edit.close();say('Item saved • සුරැකුණා')}catch{$('#err').textContent='Save failed. Check device storage and try again.'}finally{$('#save').disabled=false}
+ try{await writeItems([x],!!current);$('#q').value='';await refresh();edit.close();say('#'+x.itemCode+' saved • '+stockLabel(x))}catch{$('#err').textContent='Save failed. Check device storage and try again.'}finally{$('#save').disabled=false}
 };
-$('#del').onclick=async()=>{if(!processing&&current&&confirm('Delete '+(current.en||current.si)+'?')){await tx('readwrite',s=>s.delete(current.id));edit.close();await refresh();say('Item deleted')}};
+$('#del').onclick=async()=>{if(!processing&&current&&confirm('Delete '+(current.en||current.si)+'?')){await tx('readwrite',s=>s.delete(current.itemCode));edit.close();await refresh();say('Item deleted')}};
 let stream,scanner,run=0,mode,library;
 function stop(){run++;scanner?.reset();scanner=null;stream?.getTracks().forEach(t=>t.stop());stream=null;$('video').srcObject=null}
 reader.onclose=stop;
@@ -75,9 +132,9 @@ async function scan(m){
 }
 $('#scan').onclick=()=>scan('input');$('#quick').onclick=()=>scan('new');$('#findCode').onclick=()=>scan('search');
 function makeHTML(rows){
- return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LCS Stock backup</title><style>body{font:16px/1.5 system-ui;margin:20px auto;max-width:760px;color:#093f38;padding:12px}article{display:flex;align-items:center;gap:16px;border-bottom:1px solid #ccc;padding:16px 0;overflow-wrap:anywhere;break-inside:avoid}img{width:30%;height:auto;border-radius:10px}b{display:block}</style></head><body><h1>LCS Stock</h1>'+new Date().toLocaleString()+' · '+rows.length+' items<!--LCS-STOCK-1-->'+rows.map(x=>{
+ return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LCS Stock backup</title><style>body{font:16px/1.5 system-ui;margin:20px auto;max-width:760px;color:#093f38;padding:12px}article{display:flex;align-items:center;gap:16px;border-bottom:1px solid #ccc;padding:16px 0;overflow-wrap:anywhere;break-inside:avoid}img{width:30%;height:auto;border-radius:10px}b{display:block}</style></head><body><h1>LCS Stock</h1>'+new Date().toLocaleString()+' · '+rows.length+' items<!--LCS-STOCK-1--><!--NEXT-'+nextCode+'-->'+rows.map(x=>{
  const {photo,...rest}=x;
- return '<article data-lcs="'+encodeURIComponent(JSON.stringify(rest))+'">'+(photo?'<img alt="" src="'+photo+'">':'')+'<div><b>'+esc(x.en)+'</b><b>'+esc(x.si)+'</b>'+esc(x.code)+'<br>Price '+rs(x.price)+(x.profit===null?'':'<br>Profit '+rs(x.profit))+'</div></article>'
+ return '<article data-lcs="'+encodeURIComponent(JSON.stringify(rest))+'">'+(photo?'<img alt="" src="'+photo+'">':'')+'<div><b>#'+x.itemCode+' · '+stockLabel(x)+'</b><b>'+esc(x.en)+'</b><b>'+esc(x.si)+'</b>'+esc(x.code)+'<br>Price '+rs(x.price)+(x.profit===null?'':'<br>Profit '+rs(x.profit))+'</div></article>'
  }).join('')+'<!--LCS-END--></body></html>'
 }
 function readHTML(s){
@@ -85,6 +142,7 @@ function readHTML(s){
  let rows=Array.from(s.matchAll(/<article data-lcs="([^"]+)">(?:<img alt="" src="([^"]+)">)?<div>/g),m=>{
  let x=JSON.parse(decodeURIComponent(m[1]));x.photo=m[2]||'';
  if(typeof x.id!=='string'||!/^[-a-zA-Z0-9]{1,80}$/.test(x.id)||!['en','si','code'].every(k=>typeof x[k]==='string'&&x[k].length<=120)||!(x.en||x.si)||!Number.isFinite(x.price)||x.price<0||!(x.profit===null||Number.isFinite(x.profit))||![x.created,x.updated].every(Number.isFinite)||(x.photo&&!/^data:image\/jpeg;base64,[a-zA-Z0-9+/=]+$/.test(x.photo)))throw Error();
+ if(x.itemCode===undefined){x.qty=0;x.unit='pc'}else if(!validCode(x.itemCode)||!validStock(x))throw Error()
  return x
  });
  if(!rows.length||rows.length!==s.split('<article data-lcs=').length-1||rows.length!==Number(s.match(/(\d+) items<!--LCS-STOCK-1-->/)?.[1]))throw Error();
@@ -99,13 +157,13 @@ $('#download').onclick=()=>{let f=file(),a=document.createElement('a');a.href=UR
 $('#share').onclick=async()=>{try{await navigator.share({files:[file()]})}catch(e){if(e.name!=='AbortError')$('#report').textContent='Use Download HTML instead.'}};
 $('#restore').onclick=()=>$('#import').click();
 $('#import').onchange=async e=>{
- let f=e.target.files[0];if(!f)return;e.target.value='';let rows;
- try{rows=readHTML(await f.text())}catch{$('#report').textContent='Choose a complete LCS Stock HTML backup.';return}
- let ids=new Set(items.map(x=>x.id)),codes=new Set(items.map(x=>x.code));
- let incoming=rows.filter(x=>{if(ids.has(x.id)||(x.code&&codes.has(x.code)))return false;ids.add(x.id);codes.add(x.code);return true});
+ let f=e.target.files[0];if(!f)return;e.target.value='';let rows,floor=101;
+ try{let raw=await f.text();rows=readHTML(raw);let seq=Number(raw.match(/<!--NEXT-(\d+)-->/)?.[1]);if(validCode(seq))floor=seq}catch{$('#report').textContent='Choose a complete LCS Stock HTML backup.';return}
+ let keys=new Set(items.map(x=>x.itemCode)),ids=new Set(items.map(x=>x.id)),codes=new Set(items.map(x=>x.code));
+ let incoming=rows.filter(x=>{if(keys.has(x.itemCode)||ids.has(x.id)||(x.code&&codes.has(x.code)))return false;if(x.itemCode)keys.add(x.itemCode);ids.add(x.id);codes.add(x.code);return true});
  $('#report').textContent=incoming.length+' new · '+(rows.length-incoming.length)+' skipped';
  if(!incoming.length||!confirm('Restore '+incoming.length+' items?'))return;
- try{await tx('readwrite',s=>incoming.forEach(x=>s.add(x)));$('#q').value='';await refresh();backup.close();say('Restored '+incoming.length+' items')}catch{$('#report').textContent='Restore failed. Check free storage.'}
+ try{await writeItems(incoming,false,floor);$('#q').value='';await refresh();backup.close();say('Restored '+incoming.length+' items')}catch{$('#report').textContent='Restore failed. Check free storage.'}
 };
 $('#help').onclick=()=>$('#info').showModal();
 $('#offline').textContent='Open online first to prepare offline access.';
